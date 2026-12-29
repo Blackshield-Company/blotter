@@ -2,6 +2,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::cli::NormalizeArgs;
@@ -39,9 +41,22 @@ pub fn normalize_file(
     let same_file = if input == output {
         true
     } else if output.exists() {
-        match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
-            (Ok(input_path), Ok(output_path)) => input_path == output_path,
-            _ => false,
+        #[cfg(unix)]
+        {
+            match (std::fs::metadata(input), std::fs::metadata(output)) {
+                (Ok(input_metadata), Ok(output_metadata)) => {
+                    input_metadata.dev() == output_metadata.dev()
+                        && input_metadata.ino() == output_metadata.ino()
+                }
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+                (Ok(input_path), Ok(output_path)) => input_path == output_path,
+                _ => false,
+            }
         }
     } else {
         false
@@ -262,5 +277,35 @@ mod tests {
 
         assert!(err.to_string().contains("different files"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_output_without_overwriting_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.csv");
+        let output = tmp.path().join("output.csv");
+        let original = "ID,WHEN,TYPE\nA1,2026-01-01,TEST\n";
+        std::fs::write(&input, original).unwrap();
+        std::fs::hard_link(&input, &output).unwrap();
+        let cfg: MappingConfig = toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            "#,
+        )
+        .unwrap();
+
+        let err = normalize_file(&cfg, &input, &output)
+            .err()
+            .expect("a hard-linked output should be rejected");
+
+        assert!(err.to_string().contains("different files"));
+        assert_eq!(std::fs::read_to_string(input).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(output).unwrap(), original);
     }
 }
