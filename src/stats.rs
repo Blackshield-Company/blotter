@@ -37,10 +37,9 @@ pub fn compute_stats(records: &[NormalizedIncident]) -> Stats {
 
 /// "YYYY-MM-DDTHH:MM:SS" -> "YYYY-MM". Anything unexpected -> "(unparseable)".
 fn month_of(datetime: &str) -> String {
-    if datetime.len() >= 7 && datetime.as_bytes().get(4) == Some(&b'-') {
-        datetime[..7].to_string()
-    } else {
-        "(unparseable)".to_string()
+    match datetime.get(..7) {
+        Some(month) if datetime.as_bytes().get(4) == Some(&b'-') => month.to_string(),
+        _ => "(unparseable)".to_string(),
     }
 }
 
@@ -114,5 +113,6 @@ mod tests {
     fn month_extraction_handles_malformed() {
         assert_eq!(month_of("2026-03-14T21:47:00"), "2026-03");
         assert_eq!(month_of("garbage"), "(unparseable)");
+        assert_eq!(month_of("2026-€"), "(unparseable)");
     }
 }
