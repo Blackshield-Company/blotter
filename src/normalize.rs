@@ -138,15 +138,23 @@ fn build_incident(
     let category = cfg.remap_category(&raw_cat);
 
     let opt_str = |v: String| if v.is_empty() { None } else { Some(v) };
-    let opt_f64 = |v: String| -> Option<f64> { v.parse::<f64>().ok() };
+    let opt_f64 = |name: &str, v: String| -> Result<Option<f64>> {
+        if v.is_empty() {
+            return Ok(None);
+        }
+        match v.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Some(n)),
+            _ => Err(anyhow!("invalid {name} value {v:?}")),
+        }
+    };
 
     Ok(NormalizedIncident {
         incident_id,
         datetime,
         category,
         description: get(rec, idx_desc),
-        latitude: opt_f64(get(rec, idx_lat)),
-        longitude: opt_f64(get(rec, idx_lon)),
+        latitude: opt_f64("latitude", get(rec, idx_lat))?,
+        longitude: opt_f64("longitude", get(rec, idx_lon))?,
         district_or_neighborhood: opt_str(get(rec, idx_dist)),
         source_city: cfg.source_city.clone(),
         source_url: opt_str(get(rec, idx_url)),
@@ -177,4 +185,44 @@ pub fn read_normalized(path: &Path) -> Result<Vec<NormalizedIncident>> {
         out.push(rec?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_rows_with_invalid_coordinates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.csv");
+        let output = tmp.path().join("output.csv");
+        std::fs::write(
+            &input,
+            "ID,WHEN,TYPE,LAT,LON\nA1,2026-01-01,TEST,42.5,-71.2\nA2,2026-01-02,TEST,not-a-latitude,-71.2\n",
+        )
+        .unwrap();
+        let cfg: MappingConfig = toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            latitude = "LAT"
+            longitude = "LON"
+            "#,
+        )
+        .unwrap();
+
+        let summary = normalize_file(&cfg, &input, &output).unwrap();
+
+        assert_eq!(summary.written, 1);
+        assert_eq!(summary.skipped.len(), 1);
+        assert_eq!(summary.skipped[0].0, 2);
+        assert!(summary.skipped[0].1.contains("invalid latitude"));
+        let rows = read_normalized(&output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].incident_id, "A1");
+    }
 }
