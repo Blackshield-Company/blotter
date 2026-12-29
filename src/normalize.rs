@@ -41,22 +41,24 @@ pub fn normalize_file(
     let same_file = if input == output {
         true
     } else if output.exists() {
+        let same_path = match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+            (Ok(input_path), Ok(output_path)) => input_path == output_path,
+            _ => false,
+        };
         #[cfg(unix)]
         {
-            match (std::fs::metadata(input), std::fs::metadata(output)) {
-                (Ok(input_metadata), Ok(output_metadata)) => {
-                    input_metadata.dev() == output_metadata.dev()
-                        && input_metadata.ino() == output_metadata.ino()
+            same_path
+                || match (std::fs::metadata(input), std::fs::metadata(output)) {
+                    (Ok(input_metadata), Ok(output_metadata)) => {
+                        input_metadata.dev() == output_metadata.dev()
+                            && input_metadata.ino() == output_metadata.ino()
+                    }
+                    _ => false,
                 }
-                _ => false,
-            }
         }
         #[cfg(not(unix))]
         {
-            match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
-                (Ok(input_path), Ok(output_path)) => input_path == output_path,
-                _ => false,
-            }
+            same_path
         }
     } else {
         false
@@ -97,23 +99,13 @@ pub fn normalize_file(
     let idx_dist = col(&cfg.columns.district_or_neighborhood)?;
     let idx_url = col(&cfg.columns.source_url)?;
 
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-    }
-    let mut wtr = csv::Writer::from_path(output)
-        .with_context(|| format!("opening output CSV {}", output.display()))?;
-    wtr.write_record(SCHEMA_FIELDS)?;
-
     let get = |rec: &csv::StringRecord, idx: Option<usize>| -> String {
         idx.and_then(|i| rec.get(i))
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     };
 
-    let mut written = 0usize;
+    let mut incidents = Vec::new();
     let mut skipped: Vec<(usize, String)> = Vec::new();
 
     for (i, rec) in rdr.records().enumerate() {
@@ -129,16 +121,30 @@ pub fn normalize_file(
         match build_incident(
             cfg, &rec, idx_id, idx_dt, idx_cat, idx_desc, idx_lat, idx_lon, idx_dist, idx_url, &get,
         ) {
-            Ok(incident) => {
-                write_incident(&mut wtr, &incident)?;
-                written += 1;
-            }
+            Ok(incident) => incidents.push(incident),
             Err(e) => skipped.push((row_num, e.to_string())),
         }
     }
+    drop(rdr);
 
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+    }
+    let mut wtr = csv::Writer::from_path(output)
+        .with_context(|| format!("opening output CSV {}", output.display()))?;
+    wtr.write_record(SCHEMA_FIELDS)?;
+    for incident in &incidents {
+        write_incident(&mut wtr, incident)?;
+    }
     wtr.flush()?;
-    Ok(NormalizeSummary { written, skipped })
+
+    Ok(NormalizeSummary {
+        written: incidents.len(),
+        skipped,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,6 +225,30 @@ pub fn read_normalized(path: &Path) -> Result<Vec<NormalizedIncident>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn create_file_symlink(original: &Path, link: &Path) {
+        std::os::unix::fs::symlink(original, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn create_file_symlink(original: &Path, link: &Path) {
+        std::os::windows::fs::symlink_file(original, link).unwrap();
+    }
+
+    fn basic_config() -> MappingConfig {
+        toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            "#,
+        )
+        .unwrap()
+    }
 
     #[test]
     fn skips_rows_with_invalid_coordinates() {
@@ -307,5 +337,88 @@ mod tests {
         assert!(err.to_string().contains("different files"));
         assert_eq!(std::fs::read_to_string(input).unwrap(), original);
         assert_eq!(std::fs::read_to_string(output).unwrap(), original);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rejects_output_symlink_to_input_without_overwriting_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.csv");
+        let output = tmp.path().join("output.csv");
+        let original = "ID,WHEN,TYPE\nA1,2026-01-01,TEST\n";
+        std::fs::write(&input, original).unwrap();
+        create_file_symlink(&input, &output);
+
+        let err = normalize_file(&basic_config(), &input, &output)
+            .err()
+            .expect("an output symlink to the input should be rejected");
+
+        assert!(err.to_string().contains("different files"));
+        assert_eq!(std::fs::read_to_string(input).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(output).unwrap(), original);
+    }
+
+    #[test]
+    fn normalizing_existing_output_replaces_contents_and_preserves_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.csv");
+        let output = tmp.path().join("output.csv");
+        std::fs::write(&input, "ID,WHEN,TYPE\nA1,2026-01-01,TEST\n").unwrap();
+        std::fs::write(&output, "stale,output\nmust,be-replaced\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let summary = normalize_file(&basic_config(), &input, &output).unwrap();
+
+        assert_eq!(summary.written, 1);
+        assert!(summary.skipped.is_empty());
+        let rows = read_normalized(&output).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].incident_id, "A1");
+        assert!(!std::fs::read_to_string(&output)
+            .unwrap()
+            .contains("be-replaced"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn normalizing_through_output_symlink_updates_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("input.csv");
+        let target = tmp.path().join("target.csv");
+        let output = tmp.path().join("output.csv");
+        let original = "ID,WHEN,TYPE\nA1,2026-01-01,TEST\n";
+        std::fs::write(&input, original).unwrap();
+        std::fs::write(&target, "stale output\n").unwrap();
+        create_file_symlink(&target, &output);
+
+        let summary = normalize_file(&basic_config(), &input, &output).unwrap();
+
+        assert_eq!(summary.written, 1);
+        assert!(summary.skipped.is_empty());
+        assert!(std::fs::symlink_metadata(&output)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), original);
+        let rows = read_normalized(&target).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].incident_id, "A1");
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            std::fs::read_to_string(&target).unwrap()
+        );
     }
 }
