@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::schema::{is_standard_category, STANDARD_CATEGORIES};
@@ -71,7 +71,11 @@ impl MappingConfig {
                 self.datetime_format
             );
         }
+        let mut seen_categories = HashSet::with_capacity(self.categories.len());
         for (raw, mapped) in &self.categories {
+            if !seen_categories.insert(raw.trim().to_lowercase()) {
+                bail!("mapping config: duplicate category mapping for {:?}", raw);
+            }
             if !is_standard_category(mapped) {
                 bail!(
                     "mapping config: category {:?} maps to {:?}, which is not a \
@@ -160,6 +164,27 @@ mod tests {
 
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("invalid datetime_format"));
+    }
+
+    #[test]
+    fn rejects_case_insensitive_duplicate_categories() {
+        let cfg: MappingConfig = toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            [categories]
+            "THEFT" = "theft"
+            " theft " = "other"
+            "#,
+        )
+        .unwrap();
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("duplicate category mapping"));
     }
 
     #[test]
