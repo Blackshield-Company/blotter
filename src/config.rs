@@ -63,6 +63,14 @@ impl MappingConfig {
         if self.datetime_format.trim().is_empty() {
             bail!("mapping config: datetime_format must not be empty");
         }
+        if chrono::format::strftime::StrftimeItems::new(&self.datetime_format)
+            .any(|item| matches!(item, chrono::format::Item::Error))
+        {
+            bail!(
+                "mapping config: invalid datetime_format {:?}",
+                self.datetime_format
+            );
+        }
         for (raw, mapped) in &self.categories {
             if !is_standard_category(mapped) {
                 bail!(
@@ -134,6 +142,24 @@ mod tests {
     #[test]
     fn rejects_mismatched_datetime() {
         assert!(parse_datetime("03/14/2026", "%Y-%m-%d %H:%M").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_datetime_format() {
+        let cfg: MappingConfig = toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d %Q"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            "#,
+        )
+        .unwrap();
+
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("invalid datetime_format"));
     }
 
     #[test]
