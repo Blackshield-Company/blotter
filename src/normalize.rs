@@ -36,6 +36,20 @@ pub fn normalize_file(
     input: &Path,
     output: &Path,
 ) -> Result<NormalizeSummary> {
+    let same_file = if input == output {
+        true
+    } else if output.exists() {
+        match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
+            (Ok(input_path), Ok(output_path)) => input_path == output_path,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if same_file {
+        return Err(anyhow!("input and output CSV must be different files"));
+    }
+
     let mut rdr = csv::ReaderBuilder::new()
         .flexible(false)
         .from_path(input)
@@ -224,5 +238,29 @@ mod tests {
         let rows = read_normalized(&output).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].incident_id, "A1");
+    }
+
+    #[test]
+    fn rejects_input_as_output_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("incidents.csv");
+        let original = "ID,WHEN,TYPE\nA1,2026-01-01,TEST\n";
+        std::fs::write(&path, original).unwrap();
+        let cfg: MappingConfig = toml::from_str(
+            r#"
+            source_city = "Testville"
+            datetime_format = "%Y-%m-%d"
+            [columns]
+            incident_id = "ID"
+            datetime = "WHEN"
+            category = "TYPE"
+            "#,
+        )
+        .unwrap();
+
+        let err = normalize_file(&cfg, &path, &path).err().unwrap();
+
+        assert!(err.to_string().contains("different files"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 }
